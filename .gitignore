@@ -1,0 +1,14 @@
+# Build artifacts
+/quickdraw
+/QuickDraw.app/
+
+# Fyne packaging scratch
+*.icns
+
+# macOS
+.DS_Store
+
+# Editor
+.vscode/
+.idea/
+*.swp
