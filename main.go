@@ -16,12 +16,39 @@ import (
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/widget"
+	"golang.org/x/image/font"
+	"golang.org/x/image/font/gofont/goregular"
+	"golang.org/x/image/font/opentype"
+	"golang.org/x/image/math/fixed"
 )
 
 const (
 	maxUndo      = 30
 	minCanvasDim = 100
 )
+
+// tool is the active drawing mode.
+type tool int
+
+const (
+	toolBrush tool = iota
+	toolEraser
+	toolRect
+	toolEllipse
+	toolArrow
+	toolText
+)
+
+// appFont is the typeface used by the text tool, parsed once at startup.
+var appFont *opentype.Font
+
+func init() {
+	f, err := opentype.Parse(goregular.TTF)
+	if err != nil {
+		panic(err)
+	}
+	appFont = f
+}
 
 type drawCanvas struct {
 	widget.BaseWidget
@@ -36,7 +63,11 @@ type drawCanvas struct {
 	brushColor color.Color
 	brushSize  float32
 	eraserSize float32
-	eraser     bool
+	tool       tool
+
+	start    fyne.Position // anchor for the in-progress shape drag
+	dragBase *image.RGBA   // raster snapshot used to redraw shape previews
+	win      fyne.Window   // owner window, for the text-entry dialog
 }
 
 func newDrawCanvas() *drawCanvas {
@@ -60,7 +91,7 @@ func newWhite(w, h int) *image.RGBA {
 }
 
 func (d *drawCanvas) activeColor() color.RGBA {
-	if d.eraser {
+	if d.tool == toolEraser {
 		return color.RGBA{255, 255, 255, 255}
 	}
 	r, g, b, a := d.brushColor.RGBA()
@@ -68,15 +99,15 @@ func (d *drawCanvas) activeColor() color.RGBA {
 }
 
 func (d *drawCanvas) activeSize() float32 {
-	if d.eraser {
+	if d.tool == toolEraser {
 		return d.eraserSize
 	}
 	return d.brushSize
 }
 
 type drawRenderer struct {
-	d              *drawCanvas
-	cursorLayer    *fyne.Container
+	d           *drawCanvas
+	cursorLayer *fyne.Container
 }
 
 func (r *drawRenderer) Layout(size fyne.Size) {
@@ -136,12 +167,9 @@ func (d *drawCanvas) stamp(cx, cy int, r float64, c color.RGBA) {
 	}
 }
 
-func (d *drawCanvas) paintSegment(p1, p2 fyne.Position) {
-	r := float64(d.activeSize()) / 2
-	if r < 0.5 {
-		r = 0.5
-	}
-	c := d.activeColor()
+// strokeLine stamps overlapping discs of radius r along p1→p2, giving a
+// round-capped line of thickness 2r.
+func (d *drawCanvas) strokeLine(p1, p2 fyne.Position, r float64, c color.RGBA) {
 	dx, dy := float64(p2.X-p1.X), float64(p2.Y-p1.Y)
 	dist := math.Hypot(dx, dy)
 	step := r / 2
@@ -156,6 +184,124 @@ func (d *drawCanvas) paintSegment(p1, p2 fyne.Position) {
 		}
 		d.stamp(int(float64(p1.X)+t*dx), int(float64(p1.Y)+t*dy), r, c)
 	}
+}
+
+func (d *drawCanvas) paintSegment(p1, p2 fyne.Position) {
+	r := float64(d.activeSize()) / 2
+	if r < 0.5 {
+		r = 0.5
+	}
+	d.strokeLine(p1, p2, r, d.activeColor())
+}
+
+// drawShape renders the active shape tool into the raster, using a→b as the
+// drag's anchor and current point.
+func (d *drawCanvas) drawShape(a, b fyne.Position) {
+	r := float64(d.activeSize()) / 2
+	if r < 0.5 {
+		r = 0.5
+	}
+	c := d.activeColor()
+	switch d.tool {
+	case toolRect:
+		d.drawRect(a, b, r, c)
+	case toolEllipse:
+		d.drawEllipse(a, b, r, c)
+	case toolArrow:
+		d.drawArrow(a, b, r, c)
+	}
+}
+
+// drawRect strokes the outline of the box bounded by a and b.
+func (d *drawCanvas) drawRect(a, b fyne.Position, r float64, c color.RGBA) {
+	x0, y0 := minF(a.X, b.X), minF(a.Y, b.Y)
+	x1, y1 := maxF(a.X, b.X), maxF(a.Y, b.Y)
+	tl, tr := fyne.NewPos(x0, y0), fyne.NewPos(x1, y0)
+	br, bl := fyne.NewPos(x1, y1), fyne.NewPos(x0, y1)
+	d.strokeLine(tl, tr, r, c)
+	d.strokeLine(tr, br, r, c)
+	d.strokeLine(br, bl, r, c)
+	d.strokeLine(bl, tl, r, c)
+}
+
+// drawEllipse strokes the ellipse inscribed in the box bounded by a and b.
+func (d *drawCanvas) drawEllipse(a, b fyne.Position, r float64, c color.RGBA) {
+	cx := float64(a.X+b.X) / 2
+	cy := float64(a.Y+b.Y) / 2
+	rx := math.Abs(float64(b.X-a.X)) / 2
+	ry := math.Abs(float64(b.Y-a.Y)) / 2
+	if rx < 0.5 && ry < 0.5 {
+		d.stamp(int(cx), int(cy), r, c)
+		return
+	}
+	// Ramanujan's perimeter approximation, used to pick a sample count dense
+	// enough that consecutive stamps overlap into a continuous outline.
+	peri := math.Pi * (3*(rx+ry) - math.Sqrt((3*rx+ry)*(rx+3*ry)))
+	step := r / 2
+	if step < 1 {
+		step = 1
+	}
+	n := int(peri/step) + 8
+	for i := 0; i <= n; i++ {
+		ang := 2 * math.Pi * float64(i) / float64(n)
+		d.stamp(int(math.Round(cx+rx*math.Cos(ang))), int(math.Round(cy+ry*math.Sin(ang))), r, c)
+	}
+}
+
+// drawArrow strokes a straight shaft a→b capped with an arrowhead at b.
+func (d *drawCanvas) drawArrow(a, b fyne.Position, r float64, c color.RGBA) {
+	d.strokeLine(a, b, r, c)
+	dx, dy := float64(b.X-a.X), float64(b.Y-a.Y)
+	length := math.Hypot(dx, dy)
+	if length < 1 {
+		return
+	}
+	ang := math.Atan2(dy, dx)
+	head := math.Max(12, r*4) // scale the head with stroke thickness
+	if head > length {
+		head = length
+	}
+	const spread = math.Pi / 7 // ~26° between shaft and each barb
+	for _, s := range []float64{ang + math.Pi - spread, ang + math.Pi + spread} {
+		tip := fyne.NewPos(float32(float64(b.X)+head*math.Cos(s)), float32(float64(b.Y)+head*math.Sin(s)))
+		d.strokeLine(b, tip, r, c)
+	}
+}
+
+// drawText renders s into the raster, centered on the point at.
+func (d *drawCanvas) drawText(s string, at fyne.Position) {
+	size := math.Max(12, float64(d.brushSize)*6) // brush slider doubles as font size
+	face, err := opentype.NewFace(appFont, &opentype.FaceOptions{Size: size, DPI: 72, Hinting: font.HintingFull})
+	if err != nil {
+		return
+	}
+	drawer := &font.Drawer{
+		Dst:  d.raster,
+		Src:  image.NewUniform(d.activeColor()),
+		Face: face,
+	}
+	adv := font.MeasureString(face, s)
+	m := face.Metrics()
+	drawer.Dot = fixed.Point26_6{
+		X: fixed.I(int(at.X)) - adv/2,
+		Y: fixed.I(int(at.Y)) + (m.Ascent-m.Descent)/2,
+	}
+	drawer.DrawString(s)
+	d.img.Refresh()
+}
+
+func minF(a, b float32) float32 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxF(a, b float32) float32 {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func (d *drawCanvas) snapshot() *image.RGBA {
@@ -174,22 +320,72 @@ func (d *drawCanvas) pushUndo() {
 
 func (d *drawCanvas) Dragged(e *fyne.DragEvent) {
 	pos := e.Position
-	if !d.dragging {
-		d.pushUndo()
+	switch d.tool {
+	case toolBrush, toolEraser:
+		if !d.dragging {
+			d.pushUndo()
+			d.last = pos
+			d.dragging = true
+			d.paintSegment(pos, pos)
+			d.img.Refresh()
+			d.updateCursor(pos)
+			return
+		}
+		d.paintSegment(d.last, pos)
+		d.img.Refresh()
 		d.last = pos
-		d.dragging = true
-		d.paintSegment(pos, pos)
+		d.updateCursor(pos)
+	case toolRect, toolEllipse, toolArrow:
+		if !d.dragging {
+			d.pushUndo()
+			d.start = pos
+			d.dragBase = d.snapshot()
+			d.dragging = true
+		} else {
+			d.restoreBase()
+		}
+		d.drawShape(d.start, pos)
 		d.img.Refresh()
 		d.updateCursor(pos)
+	default: // toolText is placed by tapping, not dragging
 		return
 	}
-	d.paintSegment(d.last, pos)
-	d.img.Refresh()
-	d.last = pos
-	d.updateCursor(pos)
 }
 
-func (d *drawCanvas) DragEnd() { d.dragging = false }
+// restoreBase resets the raster to the pre-shape snapshot so the next preview
+// frame draws from a clean slate.
+func (d *drawCanvas) restoreBase() {
+	if d.dragBase == nil {
+		return
+	}
+	if d.dragBase.Bounds() == d.raster.Bounds() {
+		copy(d.raster.Pix, d.dragBase.Pix)
+	} else {
+		d.restore(d.dragBase) // canvas was resized mid-drag
+	}
+}
+
+func (d *drawCanvas) DragEnd() {
+	d.dragging = false
+	d.dragBase = nil
+}
+
+func (d *drawCanvas) Tapped(e *fyne.PointEvent) {
+	if d.tool != toolText || d.win == nil {
+		return
+	}
+	pos := e.Position
+	entry := widget.NewEntry()
+	entry.SetPlaceHolder("Type text…")
+	items := []*widget.FormItem{widget.NewFormItem("", entry)}
+	dialog.ShowForm("Add text", "Place", "Cancel", items, func(ok bool) {
+		if !ok || entry.Text == "" {
+			return
+		}
+		d.pushUndo()
+		d.drawText(entry.Text, pos)
+	}, d.win)
+}
 
 func (d *drawCanvas) updateCursor(pos fyne.Position) {
 	s := d.activeSize()
@@ -261,6 +457,9 @@ func main() {
 	w := a.NewWindow("QuickDraw")
 
 	dc := newDrawCanvas()
+	dc.win = w
+
+	var setTool func(t tool)
 
 	colorSwatch := canvas.NewRectangle(color.Black)
 	colorSwatch.SetMinSize(fyne.NewSize(24, 24))
@@ -270,36 +469,21 @@ func main() {
 				return
 			}
 			dc.brushColor = c
-			dc.eraser = false
 			colorSwatch.FillColor = c
 			colorSwatch.Refresh()
+			if dc.tool == toolEraser {
+				setTool(toolBrush)
+			}
 		}, w)
 		picker.Advanced = true
 		picker.Show()
 	})
 
-	eraserBtn := widget.NewButton("○ Eraser", nil)
 	sizeLabel := widget.NewLabel("Size: 3")
 	sizeSlider := widget.NewSlider(1, 120)
 	sizeSlider.Value = 3
-
-	setEraser := func(on bool) {
-		dc.eraser = on
-		if on {
-			eraserBtn.SetText("● Eraser ON")
-			eraserBtn.Importance = widget.HighImportance
-			sizeSlider.SetValue(float64(dc.eraserSize))
-		} else {
-			eraserBtn.SetText("○ Eraser")
-			eraserBtn.Importance = widget.MediumImportance
-			sizeSlider.SetValue(float64(dc.brushSize))
-		}
-		eraserBtn.Refresh()
-	}
-	eraserBtn.OnTapped = func() { setEraser(!dc.eraser) }
-
 	sizeSlider.OnChanged = func(v float64) {
-		if dc.eraser {
+		if dc.tool == toolEraser {
 			dc.eraserSize = float32(v)
 		} else {
 			dc.brushSize = float32(v)
@@ -308,20 +492,57 @@ func main() {
 	}
 	sizeBox := container.NewGridWrap(fyne.NewSize(160, 30), sizeSlider)
 
+	brushBtn := widget.NewButton("Brush", func() { setTool(toolBrush) })
+	eraserBtn := widget.NewButton("Eraser", func() { setTool(toolEraser) })
+	rectBtn := widget.NewButton("Square", func() { setTool(toolRect) })
+	circleBtn := widget.NewButton("Circle", func() { setTool(toolEllipse) })
+	arrowBtn := widget.NewButton("Arrow", func() { setTool(toolArrow) })
+	textBtn := widget.NewButton("Text", func() { setTool(toolText) })
+
+	toolButtons := map[tool]*widget.Button{
+		toolBrush:   brushBtn,
+		toolEraser:  eraserBtn,
+		toolRect:    rectBtn,
+		toolEllipse: circleBtn,
+		toolArrow:   arrowBtn,
+		toolText:    textBtn,
+	}
+	// setTool switches the active tool, highlights its button, and points the
+	// size slider at that tool's remembered size (eraser keeps its own).
+	setTool = func(t tool) {
+		dc.tool = t
+		for bt, btn := range toolButtons {
+			if bt == t {
+				btn.Importance = widget.HighImportance
+			} else {
+				btn.Importance = widget.MediumImportance
+			}
+			btn.Refresh()
+		}
+		if t == toolEraser {
+			sizeSlider.SetValue(float64(dc.eraserSize))
+		} else {
+			sizeSlider.SetValue(float64(dc.brushSize))
+		}
+	}
+	setTool(toolBrush)
+
 	undoBtn := widget.NewButton("Undo", dc.Undo)
 	redoBtn := widget.NewButton("Redo", dc.Redo)
 	clearBtn := widget.NewButton("Clear", dc.Clear)
 	saveBtn := widget.NewButton("Save", func() { saveDialog(w, dc) })
 
 	toolbar := container.NewHBox(
-		colorBtn, colorSwatch, eraserBtn,
+		colorBtn, colorSwatch,
+		widget.NewSeparator(),
+		brushBtn, eraserBtn, rectBtn, circleBtn, arrowBtn, textBtn,
 		widget.NewSeparator(), sizeLabel, sizeBox,
 		widget.NewSeparator(), undoBtn, redoBtn,
 		widget.NewSeparator(), clearBtn, saveBtn,
 	)
 
 	w.SetContent(container.NewBorder(toolbar, nil, nil, nil, dc))
-	w.Resize(fyne.NewSize(1000, 700))
+	w.Resize(fyne.NewSize(1100, 700))
 
 	c := w.Canvas()
 	c.AddShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyZ, Modifier: fyne.KeyModifierSuper},
@@ -336,9 +557,17 @@ func main() {
 		case 'c', 'C':
 			dc.Clear()
 		case 'e', 'E':
-			setEraser(!dc.eraser)
+			setTool(toolEraser)
 		case 'b', 'B':
-			setEraser(false)
+			setTool(toolBrush)
+		case 'r', 'R':
+			setTool(toolRect)
+		case 'o', 'O':
+			setTool(toolEllipse)
+		case 'a', 'A':
+			setTool(toolArrow)
+		case 't', 'T':
+			setTool(toolText)
 		case '[':
 			sizeSlider.SetValue(math.Max(1, sizeSlider.Value-1))
 		case ']':

@@ -1,5 +1,7 @@
 # QuickDraw
 
+Are you tired of screen shotting a white screen and drawing it on preview? Do you want a dead simple app that you probably could have vibe coded yourself in 5 min, but instead want to download a pre-built unsigned Mac app from a random GitHub repo? Then QuickDraw is for you!
+
 A dead-simple Mac drawing app. White canvas, black lines, get out of the way.
 
 Built with [Fyne](https://fyne.io).
@@ -7,24 +9,32 @@ Built with [Fyne](https://fyne.io).
 ## Features
 
 - Freehand drawing with smooth round strokes
-- Color picker (advanced: hex / RGB / HSL)
-- Eraser toggle with its own remembered size
-- Brush size slider (1–120 px)
-- Undo / Redo (up to 30 steps)
+- **Shape tools:** square, circle, and straight arrow — drag a box (or, for the
+  arrow, drag start→end) and a live preview follows your cursor until you release
+- **Text tool:** pick the Text tool and click where you want it, type, and the
+  text is rendered centered on that point — handy for labeling a shape
+- Color picker (advanced: hex / RGB / HSL) — applies to brush, shapes, and text
+- Eraser with its own remembered size
+- Size slider (1–120 px) — sets stroke thickness, and doubles as the text size
+- Undo / Redo (up to 30 steps) — one step per shape, stroke, or text
 - Clear canvas
 - Save as PNG
 - Hover cursor shows current brush size
 
 ## Shortcuts
 
-| Key            | Action              |
-| -------------- | ------------------- |
-| `Cmd+Z`        | Undo                |
-| `Cmd+Shift+Z`  | Redo                |
-| `Cmd+S`        | Save PNG            |
-| `C`            | Clear canvas        |
-| `E`            | Toggle eraser       |
-| `B`            | Switch to brush     |
+| Key            | Action                   |
+| -------------- | ------------------------ |
+| `Cmd+Z`        | Undo                     |
+| `Cmd+Shift+Z`  | Redo                     |
+| `Cmd+S`        | Save PNG                 |
+| `B`            | Brush                    |
+| `E`            | Eraser                   |
+| `R`            | Square (rectangle)       |
+| `O`            | Circle (ellipse)         |
+| `A`            | Arrow                    |
+| `T`            | Text                     |
+| `C`            | Clear canvas             |
 | `[` / `]`      | Decrease / increase size |
 
 ## Running

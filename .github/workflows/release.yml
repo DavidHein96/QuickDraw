@@ -1,0 +1,106 @@
+name: Build & Release (macOS)
+
+# Build the Mac app and publish a downloadable release whenever you push a
+# version tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`).
+# You can also run it by hand from the Actions tab via "Run workflow".
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create (e.g. v1.0.0)'
+        required: true
+
+permissions:
+  contents: write   # needed to create the release
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14   # Apple Silicon runner
+            label: apple-silicon
+          - os: macos-13   # Intel runner
+            label: intel
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'   # keep Go in sync with the project
+          cache: true
+
+      - name: Install the Fyne packaging tool
+        run: go install fyne.io/tools/cmd/fyne@latest
+
+      - name: Package QuickDraw.app
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          "$(go env GOPATH)/bin/fyne" package \
+            -os darwin \
+            -icon icon.png \
+            -name QuickDraw \
+            -appID com.quickdraw.app
+
+      - name: Zip the .app bundle
+        run: |
+          mkdir -p dist
+          # ditto preserves the bundle's symlinks/permissions correctly (zip does not).
+          ditto -c -k --keepParent QuickDraw.app "dist/QuickDraw-macos-${{ matrix.label }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quickdraw-${{ matrix.label }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built apps
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: QuickDraw ${{ steps.tag.outputs.tag }}
+          files: dist/*.zip
+          body: |
+            ## QuickDraw ${{ steps.tag.outputs.tag }}
+
+            Native macOS build of QuickDraw.
+
+            ### Which one do I download?
+            - **Apple Silicon** (M1/M2/M3/M4 Macs): `QuickDraw-macos-apple-silicon.zip`
+            - **Intel** Macs: `QuickDraw-macos-intel.zip`
+
+            ### Installing
+            1. Download the zip for your Mac and unzip it.
+            2. Drag **QuickDraw.app** into your Applications folder.
+            3. The app is **unsigned**, so macOS Gatekeeper blocks it on first launch.
+               Either **right-click the app → Open** and confirm, or run:
+               ```sh
+               xattr -dr com.apple.quarantine /Applications/QuickDraw.app
+               ```
